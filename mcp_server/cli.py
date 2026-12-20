@@ -38,6 +38,7 @@ ERROR_EXIT_CODES: dict[str, int] = {
     "PROCESS_NOT_FOUND": EXIT_TARGET,
     "AMBIGUOUS_PROCESS_NAME": EXIT_TARGET,
     "NO_WINDOW": EXIT_TARGET,
+    "TARGET_FROZEN_WINDOW_UNSAFE": EXIT_TARGET,
     "PROTECTED_PROCESS": EXIT_PROTECTED,
     "TASK_DIR_NOT_FOUND": EXIT_CHANNEL,
     "TASK_ALREADY_PENDING": EXIT_CHANNEL,
@@ -97,15 +98,15 @@ def build_parser() -> argparse.ArgumentParser:
         ("unfreeze", "解冻（恢复）目标进程，写入 '<PID>%%'"),
         ("hide-window", "隐藏目标进程顶层窗口，写入 '<PID>-'"),
         ("show-window", "显示目标进程顶层窗口，写入 '<PID>+'"),
-        ("hide-all", "组合：冻结并隐藏窗口（复用同一底层实现）"),
-        ("restore-all", "组合：解冻并显示窗口（复用同一底层实现）"),
+        ("hide-all", "组合：先隐藏窗口再冻结（复用同一底层实现）"),
+        ("restore-all", "组合：先解冻再显示窗口（复用同一底层实现）"),
     ]
     for name, help_text in target_specs:
         p_target = sub.add_parser(name, help=help_text)
         _add_json_flag(p_target, suppress_default=True)
         p_target.add_argument(
             "target",
-            help="目标：纯数字按 PID 解析；否则按进程名精确全匹配且唯一（可省略 .exe，大小写不敏感）",
+            help="目标：ASCII 纯数字按 PID 解析；否则按进程名精确全匹配且唯一（可省略 .exe，大小写不敏感）",
         )
     return parser
 
@@ -114,11 +115,13 @@ def _parse_target(target: str) -> dict[str, Any]:
     value = (target or "").strip()
     if not value:
         raise core.HfcError("INVALID_ARGUMENTS", "target 不能为空")
-    if value.isdigit():
+    if value.isascii() and value.isdigit():
         pid = int(value)
         if pid < 1 or pid > 0xFFFFFFFF:
             raise core.HfcError("INVALID_ARGUMENTS", "PID 必须是 1 到 4294967295 之间的整数")
         return {"pid": pid, "name": None}
+    if not value.isascii() and value.isnumeric():
+        raise core.HfcError("INVALID_ARGUMENTS", "PID 必须是 ASCII 十进制数字；不接受非 ASCII 数字字符")
     if len(value) > 260:
         raise core.HfcError("INVALID_ARGUMENTS", "进程名长度不得超过 260 个字符")
     return {"pid": None, "name": value}
@@ -182,7 +185,8 @@ def format_human(command: str, payload: dict[str, Any]) -> str:
         for item in payload["tracked_targets"]:
             lines.append(
                 f"  - {_target_line(item)} frozen_at={item.get('frozen_at')} "
-                f"hidden_by_mcp={_bool(item.get('hidden_by_mcp'))} alive={_bool(item.get('alive'))}"
+                f"hidden_by_mcp={_bool(item.get('hidden_by_mcp'))} "
+                f"window_visible={_bool(item.get('window_visible'))} alive={_bool(item.get('alive'))}"
             )
         return "\n".join(lines)
     if command == "list":
@@ -219,14 +223,22 @@ def format_human(command: str, payload: dict[str, Any]) -> str:
             f"windows={step.get('windows_found')} consumed={step['task']['elapsed_ms']}ms"
         )
     if command == "hide-all":
+        if payload.get("idempotent_skip"):
+            return (
+                f"[OK] hide-all {_target_line(target)} idempotent_skip=true "
+                f"frozen={_bool(payload['frozen'])} hidden={_bool(payload['hidden'])} "
+                f"({payload['hide_window'].get('code')})"
+            )
         step = payload["hide_window"]
         if step.get("applied"):
             window_part = f"hidden=true windows={step.get('windows_found')}"
         else:
             window_part = f"hidden=false ({step.get('code')}: {step.get('message')})"
+        freeze_task = payload["freeze"].get("task") or {}
+        freeze_elapsed = freeze_task.get("elapsed_ms", "n/a")
         return (
             f"[OK] hide-all {_target_line(target)} frozen={_bool(payload['frozen'])} {window_part} "
-            f"freeze_consumed={payload['freeze']['task']['elapsed_ms']}ms"
+            f"freeze_consumed={freeze_elapsed}ms"
         )
     if command == "restore-all":
         step = payload["show_window"]
