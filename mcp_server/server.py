@@ -33,7 +33,11 @@ INTERNAL_ERROR = -32603
 INSTRUCTIONS = (
     "本服务通过 HFComponents 的 task 文件通道（仅格式一 '<PID><标记>'）控制进程冻结/解冻与窗口隐藏/显示。"
     "标记：! 冻结、% 解冻、- 隐藏窗口、+ 显示窗口。"
-    "系统关键进程、雪藏自身程序、HFComponents 组件目录下的 python/pythonw，以及本 MCP 服务自身和父进程链会被拒绝。"
+    "系统关键进程、雪藏自身程序、HFComponents/雪藏目录下的进程，以及本 MCP 服务自身和父进程链会被拒绝。"
+    "重要：上游对已冻结进程的窗口调用 ShowWindow 会阻塞 task 轮询，因此不要对已冻结进程直接调用 "
+    "snow_hide_window / snow_show_window；本服务对已知冻结目标会拒绝（TARGET_FROZEN_WINDOW_UNSAFE），"
+    "请先解冻或使用 snow_restore_all / snow_hide_all（先隐藏后冻结、先解冻后显示）。"
+    "若无法确认目标是否已被本会话之外冻结，先确认状态或先解冻，再使用组合工具，避免直接对冻结进程操作窗口。"
 )
 
 
@@ -76,7 +80,8 @@ TOOLS: list[dict[str, Any]] = [
         "description": (
             "检查 HFComponents task 通道状态：目录是否存在、当前进程是否有写权限、"
             "HFComponents/雪藏是否已安装、监听 pythonw 是否运行、使用的后端与格式说明"
-            "（仅格式一 '<PID><标记>'，禁用 Python 代码 exec）、本次会话已跟踪的冻结目标。只读。"
+            "（仅格式一 '<PID><标记>'，禁用 Python 代码 exec）、本次会话已跟踪的冻结目标。"
+            "不提交 task、无进程变更；仅做临时写权限探针并追加审计记录。"
         ),
         "inputSchema": {
             "type": "object",
@@ -90,6 +95,7 @@ TOOLS: list[dict[str, Any]] = [
             "只读列出可操作的候选进程：pid、名称、可执行路径、是否有顶层窗口及标题、工作集内存、父 PID。"
             "支持按进程名子串过滤（大小写不敏感）。自动排除系统关键进程、雪藏自身组件、"
             "HFComponents 目录下的 python/pythonw、本 MCP 服务自身及其父进程链。"
+            "窗口枚举忽略 IME/Tk 隐藏辅助窗口（如 MSCTFIME UI、Default IME、TtkMonitorWindow）。"
             "按有顶层窗口优先、内存降序排序，默认最多 50 条（上限 200）。"
         ),
         "inputSchema": {
@@ -133,6 +139,9 @@ TOOLS: list[dict[str, Any]] = [
             "隐藏目标进程的顶层窗口：写入 '<PID>-' 并等待消费确认。"
             "用 pid 或 name 指定其一；name 必须精确全匹配且唯一。"
             "目标没有顶层窗口时返回结构化 NO_WINDOW 错误。受保护进程会被拒绝。"
+            "禁止对已冻结进程直接隐藏：上游对冻结窗口调用 ShowWindow 会阻塞 task 轮询；"
+            "若目标已在本会话被冻结（snow_freeze/snow_hide_all），将拒绝并返回 TARGET_FROZEN_WINDOW_UNSAFE，"
+            "请先 snow_unfreeze 或改用 snow_restore_all/snow_hide_all。若目标可能已被本会话之外冻结，先确认状态或先解冻。"
         ),
         "inputSchema": _target_schema(),
     },
@@ -142,6 +151,9 @@ TOOLS: list[dict[str, Any]] = [
             "显示目标进程的顶层窗口：写入 '<PID>+' 并等待消费确认。"
             "用 pid 或 name 指定其一；name 必须精确全匹配且唯一。"
             "目标没有顶层窗口时返回结构化 NO_WINDOW 错误。受保护进程会被拒绝。"
+            "禁止对已冻结进程直接显示：上游对冻结窗口调用 ShowWindow 会阻塞 task 轮询；"
+            "若目标已在本会话被冻结，将拒绝并返回 TARGET_FROZEN_WINDOW_UNSAFE，请改用 snow_restore_all（先解冻后显示）。"
+            "若目标可能已被本会话之外冻结，先确认状态或先解冻。"
         ),
         "inputSchema": _target_schema(),
     },
@@ -151,6 +163,8 @@ TOOLS: list[dict[str, Any]] = [
             "组合操作：对同一目标先隐藏顶层窗口（'-'），确认后再冻结（'!'），复用同一底层 task 通道实现；"
             "此顺序避免上游对已冻结窗口调用 ShowWindow 时阻塞 task 轮询。"
             "若目标没有顶层窗口，冻结仍生效，结果中会明确标记隐藏已跳过（NO_WINDOW）。"
+            "若目标已在本会话冻结，调用会幂等跳过（idempotent_skip=true，不再下发 '-' 或 '!'）。"
+            "若无法确认目标是否已被本会话之外冻结，不要直接隐藏已冻结进程，先确认状态或先解冻。"
             "用 pid 或 name 指定其一；name 必须精确全匹配且唯一。受保护进程会被拒绝。"
         ),
         "inputSchema": _target_schema(),
@@ -158,7 +172,8 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "snow_restore_all",
         "description": (
-            "组合操作：对同一目标依次执行解冻（'%'）与显示窗口（'+'），复用同一底层 task 通道实现。"
+            "组合操作：对同一目标先解冻（'%'），确认后再显示窗口（'+'），复用同一底层 task 通道实现；"
+            "此顺序避免对已冻结窗口调用 ShowWindow 阻塞 task 轮询。"
             "若目标没有顶层窗口，解冻仍生效，结果中会明确标记显示已跳过（NO_WINDOW）。"
             "用 pid 或 name 指定其一；name 必须精确全匹配且唯一。受保护进程会被拒绝。"
         ),
@@ -352,7 +367,11 @@ class McpStdioServer:
         has_id = "id" in message
         message_id = message.get("id")
         if isinstance(message_id, (dict, list, bool)):
-            message_id = None
+            return _error_response(
+                None,
+                INVALID_REQUEST,
+                "Invalid Request: id must be a string, number, or null",
+            )
         try:
             if message.get("jsonrpc") != "2.0":
                 raise JsonRpcError(INVALID_REQUEST, "Invalid Request: jsonrpc must be '2.0'")

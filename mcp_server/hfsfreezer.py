@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import ctypes
 import ctypes.wintypes as wintypes
+import hashlib
 import json
 import math
 import os
@@ -66,7 +67,14 @@ PROTECTED_NAMES = frozenset(
         "conhost",
         "audiodg",
         "msmpeng",
+        "mpdefendercoreservice",
+        "nissrv",
+        "sgrmbroker",
         "securityhealthservice",
+        "sihost",
+        "ctfmon",
+        "taskhostw",
+        "logonui",
         "hsfreezer",
         "hsfreezerex",
         "hsfreezermagiamove",
@@ -75,6 +83,10 @@ PROTECTED_NAMES = frozenset(
         "lsaiso",
     }
 )
+
+# 顶层窗口枚举时忽略的 IME / 框架隐藏辅助窗口（按类名或标题，小写比较）。
+HELPER_WINDOW_CLASSES = frozenset({"ime", "msctfime ui", "msctfime", "ttkmonitorclass"})
+HELPER_WINDOW_TITLES = frozenset({"default ime", "msctfime ui", "ttkmonitorwindow"})
 
 
 class HfcError(Exception):
@@ -240,6 +252,10 @@ if _WINDOWS:
     _GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
     _GetWindowTextW.restype = ctypes.c_int
 
+    _GetClassNameW = _user32.GetClassNameW
+    _GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    _GetClassNameW.restype = ctypes.c_int
+
     _GetWindowThreadProcessId = _user32.GetWindowThreadProcessId
     _GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
     _GetWindowThreadProcessId.restype = wintypes.DWORD
@@ -257,13 +273,28 @@ def _base_name(name: Optional[str]) -> str:
     return value
 
 
+def _strip_extended_path_prefix(value: str) -> str:
+    if value.startswith("\\\\?\\UNC\\"):
+        return "\\\\" + value[8:]
+    if value.startswith("\\\\?\\"):
+        return value[4:]
+    return value
+
+
 def _norm_path(path: Optional[str]) -> Optional[str]:
     if not path:
         return None
     try:
-        return os.path.normcase(os.path.normpath(str(path)))
-    except (TypeError, ValueError):
-        return None
+        expanded = os.path.expanduser(str(path))
+        absolute = os.path.abspath(expanded)
+        resolved = os.path.realpath(absolute)
+        cleaned = _strip_extended_path_prefix(resolved)
+        return os.path.normcase(os.path.normpath(cleaned))
+    except (OSError, TypeError, ValueError):
+        try:
+            return os.path.normcase(os.path.normpath(str(path)))
+        except (TypeError, ValueError):
+            return None
 
 
 def _path_is_under(path: Optional[str], directory: Optional[Path | str]) -> bool:
@@ -284,14 +315,14 @@ def name_protection_reason(name: Optional[str], exe: Optional[str], task_dir: Op
     if base in PROTECTED_NAMES or "hsfreezer" in base or "雪藏" in base:
         return f"命中系统关键进程或雪藏自身保护名单: {name}"
 
-    protected_dirs: list[Path | str] = [DEFAULT_HFC_DIR]
+    protected_dirs: list[Path | str] = [DEFAULT_HFC_DIR, DEFAULT_FREEZER_DIR]
     protected_dirs.append(get_task_dir())
     if task_dir is not None:
         protected_dirs.append(Path(task_dir))
     if exe:
         for directory in protected_dirs:
             if _path_is_under(exe, directory):
-                return f"HFComponents 组件目录或 task 目录下的进程受保护: {exe}"
+                return f"HFComponents/雪藏目录或 task 目录下的进程受保护: {exe}"
     elif base in {"python", "pythonw"}:
         return f"无法确认 python/pythonw 的可执行路径，按 fail-closed 规则保护: {name}"
     return None
@@ -347,8 +378,15 @@ def _window_summary(windows: list[WindowInfo]) -> tuple[bool, bool, Optional[str
     return has_any, has_visible, title
 
 
+def _is_ignored_helper_window(title: str, class_name: str) -> bool:
+    return (
+        (class_name or "").strip().lower() in HELPER_WINDOW_CLASSES
+        or (title or "").strip().lower() in HELPER_WINDOW_TITLES
+    )
+
+
 def enumerate_top_windows() -> dict[int, list[WindowInfo]]:
-    """枚举顶层窗口；保留可见窗口或带标题的隐藏窗口。"""
+    """枚举顶层窗口；保留可见窗口或带标题的隐藏窗口，忽略 IME/Tk 辅助窗口。"""
 
     _require_windows()
     result: dict[int, list[WindowInfo]] = {}
@@ -367,6 +405,12 @@ def enumerate_top_windows() -> dict[int, list[WindowInfo]]:
                 buffer = ctypes.create_unicode_buffer(length + 1)
                 _GetWindowTextW(hwnd, buffer, length + 1)
                 title = buffer.value
+            class_buffer = ctypes.create_unicode_buffer(256)
+            class_name = ""
+            if _GetClassNameW(hwnd, class_buffer, 256) > 0:
+                class_name = class_buffer.value
+            if _is_ignored_helper_window(title, class_name):
+                return True
             if not visible and not title:
                 return True
             hwnd_value = hwnd if isinstance(hwnd, int) else int(getattr(hwnd, "value", 0) or 0)
@@ -628,14 +672,15 @@ def submit_task(
                 handle.write(payload.encode("ascii"))
                 handle.flush()
                 os.fsync(handle.fileno())
-            if task_path.exists():
+            try:
+                # Windows 下 os.rename 在目标存在时原子抛 FileExistsError，不会静默覆盖
+                os.rename(tmp_path, task_path)
+            except FileExistsError as exc:
                 raise HfcError(
                     "TASK_ALREADY_PENDING",
                     f"已存在待处理的 task 文件，拒绝覆盖: {task_path}",
-                    details={"task_path": str(task_path)},
-                )
-            try:
-                os.replace(tmp_path, task_path)
+                    details={"task_path": str(task_path), "reason": "target_exists_at_rename"},
+                ) from exc
             except PermissionError as exc:
                 raise HfcError(
                     "TASK_WRITE_DENIED",
@@ -685,29 +730,54 @@ def submit_task(
             except OSError:
                 pass
 
-        started = time.monotonic()
-        while True:
-            if not task_path.exists():
-                elapsed_ms = round((time.monotonic() - started) * 1000, 1)
-                return {
-                    "task_path": str(task_path),
-                    "payload": payload.rstrip("\n"),
-                    "pid": pid,
-                    "marker": marker,
-                    "consumed": True,
-                    "elapsed_ms": elapsed_ms,
-                }
-            elapsed = time.monotonic() - started
-            if elapsed >= timeout:
+    started = time.monotonic()
+    while True:
+        if not task_path.exists():
+            elapsed_ms = round((time.monotonic() - started) * 1000, 1)
+            return {
+                "task_path": str(task_path),
+                "payload": payload.rstrip("\n"),
+                "pid": pid,
+                "marker": marker,
+                "consumed": True,
+                "elapsed_ms": elapsed_ms,
+            }
+        elapsed = time.monotonic() - started
+        if elapsed >= timeout:
+            with _TASK_LOCK:
                 withdrawn = False
                 withdraw_error: Optional[str] = None
                 existed_at_timeout = task_path.exists()
-                try:
-                    if existed_at_timeout:
-                        task_path.unlink()
-                    withdrawn = not task_path.exists()
-                except OSError as exc:
-                    withdraw_error = f"{type(exc).__name__}: {exc}"
+                content_matched = False
+                skipped_reason: Optional[str] = None
+                current_length: Optional[int] = None
+                current_sha_prefix: Optional[str] = None
+                if not existed_at_timeout:
+                    skipped_reason = "task_not_found_at_timeout"
+                else:
+                    try:
+                        current_content = task_path.read_bytes()
+                    except FileNotFoundError:
+                        skipped_reason = "task_disappeared_before_withdraw"
+                    except OSError as exc:
+                        skipped_reason = "task_read_failed"
+                        withdraw_error = f"{type(exc).__name__}: {exc}"
+                    else:
+                        current_length = len(current_content)
+                        current_sha_prefix = hashlib.sha256(current_content).hexdigest()[:16]
+                        content_matched = current_content == payload.encode("ascii")
+                        if content_matched:
+                            try:
+                                task_path.unlink()
+                                withdrawn = not task_path.exists()
+                                if not withdrawn:
+                                    skipped_reason = "task_still_exists_after_unlink"
+                            except FileNotFoundError:
+                                skipped_reason = "task_disappeared_before_unlink"
+                            except OSError as exc:
+                                withdraw_error = f"{type(exc).__name__}: {exc}"
+                        else:
+                            skipped_reason = "task_content_changed"
                 raise HfcError(
                     "TASK_NOT_CONSUMED",
                     f"task 文件在 {timeout:.2f} 秒内未被 HFComponents 消费: {task_path}",
@@ -719,13 +789,17 @@ def submit_task(
                         "timeout_sec": timeout,
                         "elapsed_ms": round(elapsed * 1000, 1),
                         "task_existed_at_timeout": existed_at_timeout,
+                        "task_content_matched": content_matched,
                         "task_still_exists": task_path.exists(),
                         "withdrawn": withdrawn,
+                        "withdraw_skipped_reason": skipped_reason,
                         "withdraw_error": withdraw_error,
+                        "current_task_length": current_length,
+                        "current_task_sha256_prefix": current_sha_prefix,
                         "hint": "确认 HFComponents 的 pythonw.exe（SklearnHF.pyd）正在运行，且当前用户有权限写入并删除 task 文件",
                     },
                 )
-            time.sleep(POLL_INTERVAL_SEC)
+        time.sleep(POLL_INTERVAL_SEC)
 
 
 def probe_dir_writable(directory: Path) -> tuple[bool, Optional[str]]:
@@ -819,6 +893,19 @@ class FreezerService:
         if extra:
             record.update(extra)
         path = self.audit_log
+        audit_norm = _norm_path(str(path))
+        task_file_path = self.task_dir / TASK_FILE_NAME
+        task_norm = _norm_path(str(task_file_path))
+        if audit_norm and task_norm and audit_norm == task_norm:
+            raise HfcError(
+                "AUDIT_LOG_FAILED",
+                f"审计日志路径与 HFComponents task 文件冲突，拒绝写入: {path}",
+                details={
+                    "audit_log": str(path),
+                    "task_path": str(task_file_path),
+                    "reason": "audit_log_conflicts_task_file",
+                },
+            )
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
             with open(path, "a", encoding="utf-8", newline="\n") as handle:
@@ -831,13 +918,6 @@ class FreezerService:
             ) from exc
         return record
 
-    def _audit_safe(self, *args: Any, **kwargs: Any) -> Optional[dict[str, Any]]:
-        try:
-            self._audit(*args, **kwargs)
-            return None
-        except HfcError as exc:
-            return exc.to_dict()
-
     def _audit_error(
         self,
         action: str,
@@ -846,9 +926,11 @@ class FreezerService:
         target_name: Optional[str],
         extra: Optional[dict[str, Any]] = None,
     ) -> HfcError:
-        audit_error = self._audit_safe(action, target_pid, target_name, "error", error.code, error.message, extra)
-        if audit_error:
-            error.details = {**error.details, "audit_error": audit_error}
+        try:
+            self._audit(action, target_pid, target_name, "error", error.code, error.message, extra)
+        except HfcError as audit_error:
+            audit_error.details = {**audit_error.details, "original_error": error.to_dict()}
+            raise audit_error from error
         return error
 
     def _audit_success(
@@ -910,7 +992,7 @@ class FreezerService:
                     "+": "show window（显示窗口）",
                 },
                 "format_two_python_exec": "disabled_by_design",
-                "note": "上游 HFComponents pythonw 消费 task 文件后自动删除（含出错）；本服务写入同目录临时文件后原子替换并等待消费确认。",
+                "note": "上游 HFComponents pythonw 消费 task 文件后自动删除（含出错）；本服务写入同目录临时文件后以不覆盖目标的原子重命名发布 task，并等待消费确认。",
             },
             "task_dir": str(task_dir),
             "task_path": str(task_path),
@@ -992,23 +1074,32 @@ class FreezerService:
             "truncated": matched > len(selected),
             "processes": [_proc_summary(p) for p in selected],
         }
-        audit_error = self._audit_safe(
-            "list_processes",
-            None,
-            query_value or None,
-            "success",
-            "OK",
-            f"matched={matched}, returned={len(selected)}",
-            {"query": query, "limit": limit, "matched": matched, "returned": len(selected)},
-        )
-        if audit_error:
-            result["audit_error"] = audit_error
+        try:
+            self._audit(
+                "list_processes",
+                None,
+                query_value or None,
+                "success",
+                "OK",
+                f"matched={matched}, returned={len(selected)}",
+                {"query": query, "limit": limit, "matched": matched, "returned": len(selected)},
+            )
+        except HfcError as exc:
+            exc.details = {**exc.details, "operation_result": result}
+            raise
         return result
 
     def _submit_marker(self, proc: ProcessInfo, marker: str) -> dict[str, Any]:
         return submit_task(self.task_dir, proc.pid, marker, timeout_sec=self.timeout_sec)
 
-    def _do_freeze(self, proc: ProcessInfo, via: Optional[str] = None) -> dict[str, Any]:
+    def _do_freeze(
+        self,
+        proc: ProcessInfo,
+        via: Optional[str] = None,
+        *,
+        hidden_by_mcp: Optional[bool] = None,
+        window_visible: Optional[bool] = None,
+    ) -> dict[str, Any]:
         try:
             task_result = self._submit_marker(proc, ACTION_MARKERS["freeze"])
         except HfcError as exc:
@@ -1016,14 +1107,18 @@ class FreezerService:
                 "freeze", exc, proc.pid, proc.name, {"via": via, "marker": ACTION_MARKERS["freeze"]}
             )
         existing = self._tracked.get(proc.pid, {})
+        tracked_hidden = (
+            bool(existing.get("hidden_by_mcp", False)) if hidden_by_mcp is None else bool(hidden_by_mcp)
+        )
+        tracked_visible = proc.window_visible if window_visible is None else bool(window_visible)
         self._tracked[proc.pid] = {
             "pid": proc.pid,
             "name": proc.name,
             "exe": proc.exe,
             "frozen_at": _utc_now_iso(),
-            "hidden_by_mcp": bool(existing.get("hidden_by_mcp", False)),
+            "hidden_by_mcp": tracked_hidden,
             "has_window": proc.has_window,
-            "window_visible": proc.window_visible,
+            "window_visible": tracked_visible,
             "window_title": proc.window_title,
         }
         result = {
@@ -1075,25 +1170,48 @@ class FreezerService:
     ) -> dict[str, Any]:
         marker = ACTION_MARKERS[action]
         verb = "隐藏" if action == "hide_window" else "显示"
+        if proc.pid in self._tracked:
+            tracked_entry = self._tracked[proc.pid]
+            error = HfcError(
+                "TARGET_FROZEN_WINDOW_UNSAFE",
+                (
+                    f"拒绝对已冻结进程 {proc.pid} ({proc.name}) 下发 '{marker}'："
+                    "上游对已冻结窗口执行窗口操作会阻塞 HFComponents task 轮询。"
+                    "请先 snow_unfreeze 或 snow_restore_all 解冻，再单独隐藏/显示窗口；"
+                    "隐藏并冻结请使用 snow_hide_all（先隐藏后冻结）。"
+                ),
+                details={
+                    "target": _proc_summary(proc),
+                    "marker": marker,
+                    "tracked_state": dict(tracked_entry),
+                    "hint": "先 snow_unfreeze / snow_restore_all 解冻后再执行窗口操作，或使用 snow_hide_all / snow_restore_all 组合工具",
+                },
+            )
+            raise self._audit_error(action, error, proc.pid, proc.name, {"via": via, "marker": marker})
         windows = get_windows_for_pid(proc.pid)
         if not windows:
             message = f"目标进程 {proc.pid} ({proc.name}) 没有顶层窗口，无法{verb}"
             if allow_no_window:
-                self._audit_safe(
-                    action,
-                    proc.pid,
-                    proc.name,
-                    "skipped",
-                    "NO_WINDOW",
-                    message,
-                    {"via": via, "marker": marker},
-                )
-                return {
+                skip_result = {
                     "applied": False,
                     "code": "NO_WINDOW",
                     "message": message,
                     "windows_found": 0,
                 }
+                try:
+                    self._audit(
+                        action,
+                        proc.pid,
+                        proc.name,
+                        "skipped",
+                        "NO_WINDOW",
+                        message,
+                        {"via": via, "marker": marker},
+                    )
+                except HfcError as exc:
+                    exc.details = {**exc.details, "operation_result": skip_result}
+                    raise
+                return skip_result
             error = HfcError(
                 "NO_WINDOW",
                 message,
@@ -1153,11 +1271,60 @@ class FreezerService:
     def hide_all(self, *, pid: Optional[int] = None, name: Optional[str] = None) -> dict[str, Any]:
         with self._lock:
             proc = self._resolve(pid, name, "snow_hide_all")
+            if proc.pid in self._tracked:
+                existing = self._tracked[proc.pid]
+                hidden_state = bool(existing.get("hidden_by_mcp", False))
+                message = (
+                    f"目标进程 {proc.pid} ({proc.name}) 已在本会话冻结；为防上游对冻结窗口调用 ShowWindow "
+                    "阻塞 task 轮询，snow_hide_all 幂等跳过，未再次下发 '-' 或 '!'。"
+                    "如需重新隐藏，请先 snow_unfreeze/snow_restore_all 解冻后再调用 snow_hide_all。"
+                )
+                skip_result = {
+                    "target": _proc_summary(proc),
+                    "hide_window": {
+                        "applied": False,
+                        "code": "ALREADY_FROZEN",
+                        "message": message,
+                    },
+                    "freeze": {
+                        "target": _proc_summary(proc),
+                        "marker": None,
+                        "task": None,
+                        "tracked": True,
+                        "skipped": True,
+                        "code": "ALREADY_FROZEN",
+                        "message": message,
+                    },
+                    "frozen": True,
+                    "hidden": hidden_state,
+                    "idempotent_skip": True,
+                    "tracked_state": dict(existing),
+                }
+                try:
+                    self._audit(
+                        "snow_hide_all",
+                        proc.pid,
+                        proc.name,
+                        "skipped",
+                        "ALREADY_FROZEN",
+                        message,
+                        {"via": "snow_hide_all", "hidden_by_mcp": hidden_state},
+                    )
+                except HfcError as exc:
+                    exc.details = {**exc.details, "operation_result": skip_result}
+                    raise
+                return skip_result
             hide_result = self._do_window_action(
                 proc, "hide_window", allow_no_window=True, via="snow_hide_all"
             )
+            hide_applied = bool(hide_result.get("applied"))
             try:
-                freeze_result = self._do_freeze(proc, via="snow_hide_all")
+                freeze_result = self._do_freeze(
+                    proc,
+                    via="snow_hide_all",
+                    hidden_by_mcp=hide_applied,
+                    window_visible=False if hide_applied else proc.window_visible,
+                )
             except HfcError as exc:
                 exc.details = {**exc.details, "hide_window": hide_result}
                 raise
