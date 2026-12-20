@@ -1,0 +1,2 @@
+"""HsFreezer-plus tests package."""
+
