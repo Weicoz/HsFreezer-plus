@@ -47,6 +47,8 @@ class ProtocolTests(unittest.TestCase):
             self.assertEqual(result["serverInfo"]["version"], core.SERVER_VERSION)
             self.assertIn("tools", result["capabilities"])
             self.assertIn("instructions", result)
+            self.assertIn("snow_hide_window", result["instructions"])
+            self.assertIn("TARGET_FROZEN_WINDOW_UNSAFE", result["instructions"])
 
         fallback = _request(
             self.server,
@@ -102,6 +104,13 @@ class ProtocolTests(unittest.TestCase):
         list_schema = next(t for t in tools if t["name"] == "list_processes")["inputSchema"]
         self.assertEqual(list_schema["properties"]["limit"]["maximum"], 200)
         self.assertEqual(list_schema["properties"]["limit"]["default"], 50)
+        descriptions = {t["name"]: t["description"] for t in tools}
+        self.assertIn("不提交 task", descriptions["hfc_status"])
+        self.assertIn("审计", descriptions["hfc_status"])
+        self.assertIn("TARGET_FROZEN_WINDOW_UNSAFE", descriptions["snow_hide_window"])
+        self.assertIn("TARGET_FROZEN_WINDOW_UNSAFE", descriptions["snow_show_window"])
+        self.assertIn("idempotent_skip", descriptions["snow_hide_all"])
+        self.assertIn("MSCTFIME UI", descriptions["list_processes"])
 
     def test_tools_call_hfc_status_and_list_processes(self) -> None:
         procs = make_fake_procs()
@@ -249,6 +258,18 @@ class ProtocolTests(unittest.TestCase):
         response = self.server.process_line(json.dumps(raw))
         self.assertEqual(response["error"]["code"], mcp_server.INVALID_PARAMS)
 
+    def test_invalid_ids_return_invalid_request(self) -> None:
+        for bad_id in (True, False, {"a": 1}, [1, 2]):
+            with self.subTest(bad_id=bad_id):
+                raw = {"jsonrpc": "2.0", "id": bad_id, "method": "ping"}
+                response = self.server.process_line(json.dumps(raw))
+                self.assertEqual(response["error"]["code"], mcp_server.INVALID_REQUEST)
+                self.assertIsNone(response["id"])
+                self.assertNotIn("result", response)
+        null_id = self.server.process_line(json.dumps({"jsonrpc": "2.0", "id": None, "method": "ping"}))
+        self.assertEqual(null_id["result"], {})
+        self.assertIsNone(null_id["id"])
+
     def test_unexpected_exception_returns_structured_tool_error(self) -> None:
         stderr = io.StringIO()
         server = mcp_server.McpStdioServer(service=self.service, stderr=stderr)
@@ -263,4 +284,3 @@ class ProtocolTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
-

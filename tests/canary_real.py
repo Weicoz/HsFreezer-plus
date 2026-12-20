@@ -182,6 +182,21 @@ def main(argv: Optional[list[str]] = None) -> int:
         if frozen_a is None or frozen_a != frozen_b:
             raise AssertionError(f"冻结期间心跳未停止: {evidence['freeze']}")
 
+        # 冻结态危险窗口操作必须被服务层拒绝，不向下游下发 '-'，避免阻塞 watcher
+        unsafe_payload, unsafe_is_error = call_tool(
+            "snow_hide_window-frozen-rejected",
+            "snow_hide_window",
+            {"pid": target_pid},
+            expect_error=True,
+        )
+        unsafe_code = (unsafe_payload.get("error") or {}).get("code")
+        evidence["frozen_window_rejected"] = {
+            "isError": unsafe_is_error,
+            "error": unsafe_payload.get("error"),
+        }
+        if unsafe_code != "TARGET_FROZEN_WINDOW_UNSAFE":
+            raise AssertionError(f"冻结后 hide 未被拒绝: {evidence['frozen_window_rejected']}")
+
         unfreeze_payload, _ = call_tool("snow_unfreeze", "snow_unfreeze", {"pid": target_pid})
         resumed_ticker = wait_heartbeat_advance(heartbeat, frozen_b, timeout=6.0)
         evidence["unfreeze"] = {
@@ -194,6 +209,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         hide_payload, _ = call_tool("snow_hide_window", "snow_hide_window", {"pid": target_pid})
         hidden_ok = wait_win32_visible(target_pid, False, timeout=4.0)
         win32_actual_after_hide = win32_pid_has_visible_window(target_pid)
+        hide_titles = hide_payload["hide_window"].get("window_titles", [])
+        hide_windows_found = hide_payload["hide_window"].get("windows_found")
         time.sleep(0.3)
         list_hidden, _ = call_tool(
             "list_processes-hidden", "list_processes", {"query": "python", "limit": 200}
@@ -203,18 +220,30 @@ def main(argv: Optional[list[str]] = None) -> int:
             "task": hide_payload["hide_window"]["task"],
             "hidden_ok": hidden_ok,
             "win32_visible_actual_after_hide": win32_actual_after_hide,
+            "windows_found": hide_windows_found,
+            "window_titles": hide_titles,
             "list_after_hide": {
                 "has_window": target_hidden["has_window"],
                 "window_visible": target_hidden["window_visible"],
                 "window_title": target_hidden["window_title"],
             },
         }
-        if not hidden_ok or win32_actual_after_hide or target_hidden["window_visible"]:
+        helper_titles = {"msctfime ui", "default ime", "ttkmonitorwindow"}
+        if any((title or "").strip().lower() in helper_titles for title in hide_titles):
+            raise AssertionError(f"隐藏窗口结果包含 IME/Tk 辅助窗口: {hide_titles}")
+        if (
+            not hidden_ok
+            or win32_actual_after_hide
+            or target_hidden["window_visible"]
+            or not hide_windows_found
+        ):
             raise AssertionError(f"隐藏窗口后仍可见: {evidence['hide_window']}")
 
         show_payload, _ = call_tool("snow_show_window", "snow_show_window", {"pid": target_pid})
         shown_ok = wait_win32_visible(target_pid, True, timeout=4.0)
         win32_actual_after_show = win32_pid_has_visible_window(target_pid)
+        show_titles = show_payload["show_window"].get("window_titles", [])
+        show_windows_found = show_payload["show_window"].get("windows_found")
         time.sleep(0.3)
         list_shown, _ = call_tool(
             "list_processes-shown", "list_processes", {"query": "python", "limit": 200}
@@ -224,13 +253,22 @@ def main(argv: Optional[list[str]] = None) -> int:
             "task": show_payload["show_window"]["task"],
             "shown_ok": shown_ok,
             "win32_visible_actual_after_show": win32_actual_after_show,
+            "windows_found": show_windows_found,
+            "window_titles": show_titles,
             "list_after_show": {
                 "has_window": target_shown["has_window"],
                 "window_visible": target_shown["window_visible"],
                 "window_title": target_shown["window_title"],
             },
         }
-        if not shown_ok or not win32_actual_after_show or not target_shown["window_visible"]:
+        if any((title or "").strip().lower() in helper_titles for title in show_titles):
+            raise AssertionError(f"显示窗口结果包含 IME/Tk 辅助窗口: {show_titles}")
+        if (
+            not shown_ok
+            or not win32_actual_after_show
+            or not target_shown["window_visible"]
+            or not show_windows_found
+        ):
             raise AssertionError(f"显示窗口后仍不可见: {evidence['show_window']}")
 
         # 3) 组合工具 hide_all / restore_all
@@ -319,6 +357,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         "tools": evidence.get("tools"),
         "status_before": evidence.get("status_before"),
         "freeze": evidence.get("freeze"),
+        "frozen_window_rejected": evidence.get("frozen_window_rejected"),
         "unfreeze": evidence.get("unfreeze"),
         "hide_window": evidence.get("hide_window"),
         "show_window": evidence.get("show_window"),

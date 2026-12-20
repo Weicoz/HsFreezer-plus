@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import ctypes
 import json
 import os
-import re
 import shutil
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -19,6 +21,15 @@ def _read_audit(path: Path) -> list[dict]:
     if not path.exists():
         return []
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
+def _get_short_path(path: Path | str) -> str:
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.GetShortPathNameW.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_uint]
+    kernel32.GetShortPathNameW.restype = ctypes.c_uint
+    buffer = ctypes.create_unicode_buffer(1024)
+    length = kernel32.GetShortPathNameW(str(path), buffer, 1024)
+    return buffer.value if length else ""
 
 
 class ProtectionTests(unittest.TestCase):
@@ -41,7 +52,14 @@ class ProtectionTests(unittest.TestCase):
             "conhost.exe",
             "audiodg.exe",
             "MsMpEng.exe",
+            "MpDefenderCoreService.exe",
+            "nissrv.exe",
+            "SgrmBroker.exe",
             "SecurityHealthService.exe",
+            "sihost.exe",
+            "ctfmon.exe",
+            "taskhostw.exe",
+            "logonui.exe",
             "HsFreezer.exe",
             "HsFreezerEx.exe",
             "HsFreezerMagiaMove.exe",
@@ -63,6 +81,61 @@ class ProtectionTests(unittest.TestCase):
         self.assertIsNotNone(core.name_protection_reason("python.exe", hfc_python))
         self.assertIsNotNone(core.name_protection_reason("python.exe", None))
         self.assertIsNone(core.name_protection_reason("python.exe", r"C:\Python311\python.exe"))
+
+    def test_default_freezer_dir_protected(self) -> None:
+        self.assertIsNotNone(core.name_protection_reason("Helper.exe", r"C:\HsFreezer\Helper.exe"))
+        self.assertIsNotNone(
+            core.name_protection_reason("Anything.exe", str(core.DEFAULT_FREEZER_DIR / "sub" / "Anything.exe"))
+        )
+
+    def test_path_normalization_relative_extended_prefix_and_short_path(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            hfc_dir = root / "hfc-long-directory-name-for-short-path"
+            hfc_dir.mkdir()
+            exe = hfc_dir / "pythonw.exe"
+            exe.write_bytes(b"stub")
+            (hfc_dir / "SklearnHF.pyd").write_bytes(b"stub")
+
+            self.assertTrue(core._path_is_under(str(exe), hfc_dir))
+            self.assertTrue(core._path_is_under("\\\\?\\" + str(exe), hfc_dir))
+            self.assertEqual(
+                core._strip_extended_path_prefix("\\\\?\\UNC\\server\\share\\x"),
+                "\\\\server\\share\\x",
+            )
+
+            original_cwd = os.getcwd()
+            os.chdir(root)
+            try:
+                relative_dir = hfc_dir.name
+                self.assertTrue(core._path_is_under(str(exe), relative_dir))
+                self.assertIsNotNone(core.name_protection_reason("pythonw.exe", str(exe), task_dir=relative_dir))
+                watcher = core.ProcessInfo(pid=9101, ppid=1, name="pythonw.exe", exe=str(exe))
+                self.assertTrue(core._is_hfc_process(watcher, Path(relative_dir)))
+            finally:
+                os.chdir(original_cwd)
+
+            short_dir = _get_short_path(hfc_dir)
+            if short_dir and os.path.normcase(short_dir) != os.path.normcase(str(hfc_dir)):
+                self.assertTrue(core._path_is_under(str(exe), short_dir))
+                self.assertIsNotNone(core.name_protection_reason("pythonw.exe", str(exe), task_dir=short_dir))
+            else:  # pragma: no cover - 依赖卷是否启用 8.3 短路径
+                self.skipTest("当前卷未启用 8.3 短路径或短路径与长路径相同")
+
+    def test_path_normalization_symlink(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            real_dir = root / "real-hfc"
+            real_dir.mkdir()
+            exe = real_dir / "pythonw.exe"
+            exe.write_bytes(b"stub")
+            link = root / "hfc-link"
+            try:
+                os.symlink(real_dir, link, target_is_directory=True)
+            except (OSError, NotImplementedError) as exc:
+                self.skipTest(f"无法创建目录符号链接: {exc}")
+            self.assertTrue(core._path_is_under(str(exe), link))
+            self.assertIsNotNone(core.name_protection_reason("pythonw.exe", str(exe), task_dir=link))
 
     def test_self_and_parent_chain_protected(self) -> None:
         procs = make_fake_procs() + [
@@ -154,21 +227,21 @@ class TaskChannelTests(unittest.TestCase):
             task_dir = Path(td)
             watcher = FakeWatcher(task_dir).start()
             try:
-                original_replace = os.replace
-                replace_calls: list[tuple[Path, Path]] = []
+                original_rename = os.rename
+                rename_calls: list[tuple[Path, Path]] = []
 
-                def spy_replace(src, dst):
-                    replace_calls.append((Path(src), Path(dst)))
-                    return original_replace(src, dst)
+                def spy_rename(src, dst):
+                    rename_calls.append((Path(src), Path(dst)))
+                    return original_rename(src, dst)
 
-                with mock.patch.object(core.os, "replace", side_effect=spy_replace):
+                with mock.patch.object(core.os, "rename", side_effect=spy_rename):
                     result = core.submit_task(task_dir, 4321, "!")
                 self.assertTrue(result["consumed"])
                 self.assertEqual(watcher.payloads, ["4321!\n"])
-                self.assertEqual(len(replace_calls), 1)
-                self.assertEqual(replace_calls[0][0].parent, task_dir)
-                self.assertTrue(replace_calls[0][0].name.startswith(".plus-task-"))
-                self.assertEqual(replace_calls[0][1], task_dir / "task")
+                self.assertEqual(len(rename_calls), 1)
+                self.assertEqual(rename_calls[0][0].parent, task_dir)
+                self.assertTrue(rename_calls[0][0].name.startswith(".plus-task-"))
+                self.assertEqual(rename_calls[0][1], task_dir / "task")
                 self.assertFalse((task_dir / "task").exists())
                 self.assertEqual([p.name for p in task_dir.iterdir() if p.name.startswith(".plus-")], [])
             finally:
@@ -185,6 +258,37 @@ class TaskChannelTests(unittest.TestCase):
             self.assertEqual(task_path.read_text(encoding="ascii"), "1111!\n")
             self.assertEqual([p.name for p in task_dir.iterdir() if p.name.startswith(".plus-")], [])
 
+    def test_rename_race_maps_file_exists_and_cleans_temp(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            task_dir = Path(td)
+            task_path = task_dir / "task"
+
+            def racing_rename(src, dst):
+                Path(dst).write_text("7777%\n", encoding="ascii")
+                raise FileExistsError(17, "File exists")
+
+            with mock.patch.object(core.os, "rename", side_effect=racing_rename):
+                with self.assertRaises(core.HfcError) as cm:
+                    core.submit_task(task_dir, 1111, "!")
+            self.assertEqual(cm.exception.code, "TASK_ALREADY_PENDING")
+            self.assertEqual(cm.exception.details["reason"], "target_exists_at_rename")
+            self.assertEqual(task_path.read_text(encoding="ascii"), "7777%\n")
+            self.assertEqual([p.name for p in task_dir.iterdir() if p.name.startswith(".plus-")], [])
+
+    def test_windows_rename_does_not_overwrite_existing_target(self) -> None:
+        if os.name != "nt":
+            self.skipTest("仅验证 Windows 语义")
+        with tempfile.TemporaryDirectory() as td:
+            task_dir = Path(td)
+            src = task_dir / "src.tmp"
+            dst = task_dir / "task"
+            src.write_text("1111!\n", encoding="ascii")
+            dst.write_text("2222%\n", encoding="ascii")
+            with self.assertRaises(FileExistsError):
+                os.rename(src, dst)
+            self.assertEqual(dst.read_text(encoding="ascii"), "2222%\n")
+            self.assertTrue(src.exists())
+
     def test_missing_dir_and_write_denied(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             missing = Path(td) / "missing"
@@ -198,7 +302,7 @@ class TaskChannelTests(unittest.TestCase):
                 self.assertEqual(cm2.exception.code, "TASK_WRITE_DENIED")
                 self.assertIn("PermissionError", cm2.exception.details["os_error"])
 
-            with mock.patch.object(core.os, "replace", side_effect=PermissionError("replace denied")):
+            with mock.patch.object(core.os, "rename", side_effect=PermissionError("rename denied")):
                 with self.assertRaises(core.HfcError) as cm3:
                     core.submit_task(td, 1234, "!")
                 self.assertEqual(cm3.exception.code, "TASK_WRITE_DENIED")
@@ -218,6 +322,8 @@ class TaskChannelTests(unittest.TestCase):
             details = cm.exception.details
             self.assertFalse(details["task_still_exists"])
             self.assertTrue(details["withdrawn"])
+            self.assertTrue(details["task_content_matched"])
+            self.assertIsNone(details["withdraw_skipped_reason"])
             self.assertEqual(details["marker"], "!")
             self.assertEqual(details["pid"], 9003)
             self.assertIn("hint", details)
@@ -229,6 +335,86 @@ class TaskChannelTests(unittest.TestCase):
             self.assertEqual(records[-1]["code"], "TASK_NOT_CONSUMED")
             self.assertEqual(records[-1]["target_pid"], 9003)
             self.assertEqual(records[-1]["target_name"], "Beta.exe")
+
+    def test_concurrent_submit_does_not_overwrite_pending_task(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            task_dir = Path(td)
+            task_path = task_dir / "task"
+            first_result: dict[str, object] = {}
+
+            def first_submit() -> None:
+                try:
+                    core.submit_task(task_dir, 1111, "!", timeout_sec=0.5)
+                except BaseException as exc:  # noqa: BLE001
+                    first_result["error"] = exc
+
+            thread = threading.Thread(target=first_submit)
+            thread.start()
+            try:
+                deadline = time.time() + 2.0
+                while time.time() < deadline:
+                    if task_path.exists():
+                        break
+                    time.sleep(0.005)
+                self.assertTrue(task_path.exists())
+                self.assertEqual(task_path.read_text(encoding="ascii"), "1111!\n")
+
+                with self.assertRaises(core.HfcError) as concurrent:
+                    core.submit_task(task_dir, 2222, "%", timeout_sec=0.5)
+                self.assertEqual(concurrent.exception.code, "TASK_ALREADY_PENDING")
+                self.assertEqual(task_path.read_text(encoding="ascii"), "1111!\n")
+
+                thread.join(timeout=3.0)
+                self.assertFalse(thread.is_alive())
+                first_error = first_result.get("error")
+                self.assertIsInstance(first_error, core.HfcError)
+                assert isinstance(first_error, core.HfcError)
+                self.assertEqual(first_error.code, "TASK_NOT_CONSUMED")
+                self.assertTrue(first_error.details["withdrawn"])
+                self.assertFalse(task_path.exists())
+            finally:
+                thread.join(timeout=1.0)
+                if task_path.exists():
+                    task_path.unlink()
+
+    def test_timeout_does_not_delete_task_with_changed_content(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            task_dir = Path(td)
+            task_path = task_dir / "task"
+            result: dict[str, object] = {}
+
+            def submit() -> None:
+                try:
+                    core.submit_task(task_dir, 1111, "!", timeout_sec=0.5)
+                except BaseException as exc:  # noqa: BLE001
+                    result["error"] = exc
+
+            thread = threading.Thread(target=submit)
+            thread.start()
+            try:
+                deadline = time.time() + 2.0
+                while time.time() < deadline:
+                    if task_path.exists() and task_path.read_text(encoding="ascii") == "1111!\n":
+                        break
+                    time.sleep(0.005)
+                self.assertEqual(task_path.read_text(encoding="ascii"), "1111!\n")
+                task_path.write_text("2222%\n", encoding="ascii")
+                thread.join(timeout=3.0)
+                self.assertFalse(thread.is_alive())
+                error = result.get("error")
+                self.assertIsInstance(error, core.HfcError)
+                assert isinstance(error, core.HfcError)
+                self.assertEqual(error.code, "TASK_NOT_CONSUMED")
+                self.assertTrue(error.details["task_existed_at_timeout"])
+                self.assertFalse(error.details["task_content_matched"])
+                self.assertFalse(error.details["withdrawn"])
+                self.assertEqual(error.details["withdraw_skipped_reason"], "task_content_changed")
+                self.assertTrue(error.details["task_still_exists"])
+                self.assertEqual(task_path.read_text(encoding="ascii"), "2222%\n")
+            finally:
+                thread.join(timeout=1.0)
+                if task_path.exists():
+                    task_path.unlink()
 
     def test_env_overrides(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -372,19 +558,44 @@ class ServiceTests(unittest.TestCase):
                 self.assertTrue(result["frozen"])
                 self.assertTrue(result["hidden"])
                 self.assertEqual(watcher.payloads, ["9003-\n", "9003!\n"])
+                status_after_hide_all = service.status()
+                tracked = status_after_hide_all["tracked_targets"]
+                self.assertEqual([item["pid"] for item in tracked], [9003])
+                self.assertTrue(tracked[0]["hidden_by_mcp"])
+                self.assertFalse(tracked[0]["window_visible"])
+                self.assertTrue(tracked[0]["has_window"])
+                self.assertTrue(tracked[0]["alive"])
+
+                repeat = service.hide_all(pid=9003)
+                self.assertTrue(repeat["idempotent_skip"])
+                self.assertTrue(repeat["frozen"])
+                self.assertTrue(repeat["hidden"])
+                self.assertEqual(repeat["hide_window"]["code"], "ALREADY_FROZEN")
+                self.assertTrue(repeat["freeze"]["skipped"])
+                self.assertEqual(watcher.payloads, ["9003-\n", "9003!\n"])
+                tracked_repeat = service.status()["tracked_targets"]
+                self.assertTrue(tracked_repeat[0]["hidden_by_mcp"])
+                self.assertFalse(tracked_repeat[0]["window_visible"])
+
                 restore = service.restore_all(pid=9003)
                 self.assertTrue(restore["restored"])
                 self.assertTrue(restore["window_shown"])
                 self.assertEqual(watcher.payloads, ["9003-\n", "9003!\n", "9003%\n", "9003+\n"])
+                self.assertEqual(service.status()["tracked_targets"], [])
 
                 windowless = service.hide_all(pid=9008)
                 self.assertTrue(windowless["frozen"])
                 self.assertFalse(windowless["hidden"])
                 self.assertEqual(windowless["hide_window"]["code"], "NO_WINDOW")
+                tracked_windowless = service.status()["tracked_targets"]
+                self.assertEqual([item["pid"] for item in tracked_windowless], [9008])
+                self.assertFalse(tracked_windowless[0]["hidden_by_mcp"])
+                self.assertFalse(tracked_windowless[0]["window_visible"])
                 restore_windowless = service.restore_all(pid=9008)
                 self.assertTrue(restore_windowless["restored"])
                 self.assertFalse(restore_windowless["window_shown"])
                 self.assertEqual(restore_windowless["show_window"]["code"], "NO_WINDOW")
+                self.assertEqual(service.status()["tracked_targets"], [])
         self.assertEqual(
             watcher.payloads,
             ["9003-\n", "9003!\n", "9003%\n", "9003+\n", "9008!\n", "9008%\n"],
@@ -396,6 +607,144 @@ class ServiceTests(unittest.TestCase):
         self.assertTrue(combo_freeze)
         self.assertTrue(any(r["result"] == "success" for r in combo_hide))
         self.assertTrue(any(r["result"] == "skipped" and r["code"] == "NO_WINDOW" for r in combo_hide))
+        self.assertTrue(any(r["action"] == "snow_hide_all" and r["code"] == "ALREADY_FROZEN" for r in records))
+
+    def test_frozen_target_standalone_window_actions_rejected(self) -> None:
+        _root, _task_dir, audit, watcher, service = self._setup()
+        procs = make_fake_procs()
+        with mock.patch.object(core, "snapshot_processes", return_value=procs):
+            with mock.patch.object(core, "get_windows_for_pid", side_effect=windows_for_pid):
+                service.freeze(pid=9003)
+                self.assertEqual(watcher.payloads, ["9003!\n"])
+
+                with self.assertRaises(core.HfcError) as hide_cm:
+                    service.hide_window(pid=9003)
+                self.assertEqual(hide_cm.exception.code, "TARGET_FROZEN_WINDOW_UNSAFE")
+                self.assertEqual(hide_cm.exception.details["marker"], "-")
+                self.assertEqual(watcher.payloads, ["9003!\n"])
+
+                with self.assertRaises(core.HfcError) as show_cm:
+                    service.show_window(name="Beta")
+                self.assertEqual(show_cm.exception.code, "TARGET_FROZEN_WINDOW_UNSAFE")
+                self.assertEqual(show_cm.exception.details["marker"], "+")
+                self.assertEqual(watcher.payloads, ["9003!\n"])
+
+                skipped = service.hide_all(pid=9003)
+                self.assertTrue(skipped["idempotent_skip"])
+                self.assertFalse(skipped["hidden"])
+                self.assertEqual(skipped["hide_window"]["code"], "ALREADY_FROZEN")
+                self.assertEqual(watcher.payloads, ["9003!\n"])
+
+                restored = service.restore_all(pid=9003)
+                self.assertTrue(restored["restored"])
+                self.assertTrue(restored["window_shown"])
+                self.assertEqual(watcher.payloads, ["9003!\n", "9003%\n", "9003+\n"])
+                self.assertEqual(service.status()["tracked_targets"], [])
+
+                allowed = service.hide_window(pid=9003)
+                self.assertTrue(allowed["hide_window"]["applied"])
+                self.assertEqual(watcher.payloads, ["9003!\n", "9003%\n", "9003+\n", "9003-\n"])
+        records = _read_audit(audit)
+        unsafe_records = [r for r in records if r["code"] == "TARGET_FROZEN_WINDOW_UNSAFE"]
+        self.assertEqual({r["action"] for r in unsafe_records}, {"hide_window", "show_window"})
+        self.assertTrue(any(r["action"] == "snow_hide_all" and r["result"] == "skipped" for r in records))
+
+    def test_audit_failures_are_explicit_for_read_and_no_window_skip(self) -> None:
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        task_dir = root / "hfc"
+        task_dir.mkdir()
+        audit_dir = root / "audit-dir"
+        audit_dir.mkdir()
+        service = core.FreezerService(task_dir=task_dir, audit_log=audit_dir, timeout_sec=1.0)
+        procs = make_fake_procs()
+        with mock.patch.object(core, "snapshot_processes", return_value=procs):
+            with mock.patch.object(core, "get_windows_for_pid", side_effect=windows_for_pid):
+                with self.assertRaises(core.HfcError) as list_cm:
+                    service.list_processes(procs=procs)
+                self.assertEqual(list_cm.exception.code, "AUDIT_LOG_FAILED")
+                self.assertIn("operation_result", list_cm.exception.details)
+
+                with self.assertRaises(core.HfcError) as status_cm:
+                    service.status()
+                self.assertEqual(status_cm.exception.code, "AUDIT_LOG_FAILED")
+                self.assertIn("operation_result", status_cm.exception.details)
+
+                with self.assertRaises(core.HfcError) as skip_cm:
+                    service.hide_all(pid=9008)
+                self.assertEqual(skip_cm.exception.code, "AUDIT_LOG_FAILED")
+                self.assertEqual(skip_cm.exception.details["operation_result"]["code"], "NO_WINDOW")
+                self.assertFalse((task_dir / "task").exists())
+
+                with self.assertRaises(core.HfcError) as error_cm:
+                    service.freeze(pid=9004)
+                self.assertEqual(error_cm.exception.code, "AUDIT_LOG_FAILED")
+                self.assertEqual(
+                    error_cm.exception.details["original_error"]["code"], "PROTECTED_PROCESS"
+                )
+
+    def test_audit_log_conflicts_with_task_file(self) -> None:
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        task_dir = root / "hfc"
+        task_dir.mkdir()
+        service = core.FreezerService(
+            task_dir=task_dir,
+            audit_log=task_dir / "." / "task",
+            timeout_sec=1.0,
+        )
+        with mock.patch.object(core, "snapshot_processes", return_value=make_fake_procs()):
+            with self.assertRaises(core.HfcError) as cm:
+                service.status()
+        self.assertEqual(cm.exception.code, "AUDIT_LOG_FAILED")
+        self.assertEqual(cm.exception.details["reason"], "audit_log_conflicts_task_file")
+        self.assertEqual(cm.exception.details["task_path"], str(task_dir / "task"))
+        self.assertFalse((task_dir / "task").exists())
+
+    def test_status_relative_and_short_task_dir_detects_watcher(self) -> None:
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        hfc_dir = root / "hfc-long-directory-name-for-short-status"
+        hfc_dir.mkdir()
+        for filename in ("pythonw.exe", "python.exe", "SklearnHF.pyd"):
+            (hfc_dir / filename).write_bytes(b"stub")
+        exe = hfc_dir / "pythonw.exe"
+        procs = [
+            core.ProcessInfo(pid=9005, ppid=100, name="pythonw.exe", exe=str(exe))
+            if p.pid == 9005
+            else p
+            for p in make_fake_procs()
+        ]
+        original_cwd = os.getcwd()
+        os.chdir(root)
+        try:
+            with mock.patch.dict(os.environ, {"HFC_TASK_DIR": hfc_dir.name}, clear=False):
+                service = core.FreezerService(audit_log=root / "audit-rel.log", timeout_sec=1.0)
+                with mock.patch.object(core, "snapshot_processes", return_value=procs):
+                    status = service.status()
+                self.assertTrue(status["dir_exists"])
+                self.assertTrue(status["writable"])
+                self.assertTrue(status["hfcomponents_installed"])
+                self.assertTrue(status["watcher_running"])
+                self.assertEqual(status["watcher_pids"], [9005])
+                self.assertTrue(status["ready_for_tasks"])
+
+            short_dir = _get_short_path(hfc_dir)
+            if short_dir and os.path.normcase(short_dir) != os.path.normcase(str(hfc_dir)):
+                with mock.patch.dict(os.environ, {"HFC_TASK_DIR": short_dir}, clear=False):
+                    service_short = core.FreezerService(
+                        audit_log=root / "audit-short.log", timeout_sec=1.0
+                    )
+                    with mock.patch.object(core, "snapshot_processes", return_value=procs):
+                        status_short = service_short.status()
+                    self.assertTrue(status_short["watcher_running"])
+                    self.assertEqual(status_short["watcher_pids"], [9005])
+                    self.assertTrue(status_short["ready_for_tasks"])
+        finally:
+            os.chdir(original_cwd)
 
     def test_status_checks_channel_components_watcher_and_tracked(self) -> None:
         root, task_dir, audit, watcher, service = self._setup()
@@ -492,6 +841,24 @@ class ServiceTests(unittest.TestCase):
         records = _read_audit(audit)
         self.assertTrue(any(r["action"] == "list_processes" for r in records))
         self.assertEqual(watcher.payloads, [])
+
+
+class WindowTests(unittest.TestCase):
+    def test_helper_window_filter(self) -> None:
+        self.assertTrue(core._is_ignored_helper_window("Default IME", "IME"))
+        self.assertTrue(core._is_ignored_helper_window("MSCTFIME UI", "MSCTFIME UI"))
+        self.assertTrue(core._is_ignored_helper_window("TtkMonitorWindow", "TtkMonitorClass"))
+        self.assertFalse(core._is_ignored_helper_window("HsFreezer-plus canary test window", "TkTopLevel"))
+        self.assertFalse(core._is_ignored_helper_window("Some App", "Chrome_WidgetWin_1"))
+
+    def test_window_summary_hidden_real_window(self) -> None:
+        has_window, visible, title = core._window_summary(
+            [core.WindowInfo(hwnd=1, title="Hidden App Window", visible=False)]
+        )
+        self.assertTrue(has_window)
+        self.assertFalse(visible)
+        self.assertEqual(title, "Hidden App Window")
+        self.assertEqual(core._window_summary([]), (False, False, None))
 
 
 if __name__ == "__main__":

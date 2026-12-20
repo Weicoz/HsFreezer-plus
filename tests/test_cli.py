@@ -67,6 +67,7 @@ class CliTests(unittest.TestCase):
         self.assertEqual(cli.exit_code_for_error("AMBIGUOUS_PROCESS_NAME"), 3)
         self.assertEqual(cli.exit_code_for_error("PROCESS_NOT_FOUND"), 3)
         self.assertEqual(cli.exit_code_for_error("NO_WINDOW"), 3)
+        self.assertEqual(cli.exit_code_for_error("TARGET_FROZEN_WINDOW_UNSAFE"), 3)
         self.assertEqual(cli.exit_code_for_error("TASK_NOT_CONSUMED"), 5)
         self.assertEqual(cli.exit_code_for_error("TASK_WRITE_DENIED"), 5)
         self.assertEqual(cli.exit_code_for_error("AUDIT_LOG_FAILED"), 6)
@@ -283,6 +284,21 @@ class CliTests(unittest.TestCase):
             c4 = cli.main(["--help"])
         self.assertEqual(c4, cli.EXIT_OK)
         self.assertIn("usage:", stdout.getvalue().lower())
+        self.assertIn("先隐藏窗口再冻结", stdout.getvalue())
+
+    def test_non_ascii_digits_are_invalid_arguments(self) -> None:
+        for bad_target in ("²", "１２３", "١٢٣", "Ⅳ"):
+            with self.subTest(target=bad_target):
+                with self.assertRaises(core.HfcError) as cm:
+                    cli._parse_target(bad_target)
+                self.assertEqual(cm.exception.code, "INVALID_ARGUMENTS")
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = cli.main(["--json", "freeze", "²"])
+        self.assertEqual(code, cli.EXIT_USAGE)
+        self.assertEqual(json.loads(stdout.getvalue())["error"]["code"], "INVALID_ARGUMENTS")
+        self.assertEqual(stderr.getvalue(), "")
 
     def test_channel_errors_and_timeout_exit_code(self) -> None:
         missing_dir = self.root / "missing"
@@ -333,6 +349,41 @@ class CliTests(unittest.TestCase):
                     code2 = cli.main(["--json", "status"])
         self.assertEqual(code2, cli.EXIT_AUDIT)
         self.assertEqual(json.loads(stdout.getvalue())["error"]["code"], "AUDIT_LOG_FAILED")
+
+    def test_list_audit_failure_and_audit_task_conflict_exit_code(self) -> None:
+        with self._env(HFC_AUDIT_LOG=str(self.root)):
+            stdout = io.StringIO()
+            stderr = io.StringIO()
+            with mock.patch.object(core, "snapshot_processes", return_value=self.procs):
+                with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                    code = cli.main(["--json", "list"])
+        self.assertEqual(code, cli.EXIT_AUDIT)
+        payload = json.loads(stdout.getvalue())
+        self.assertEqual(payload["error"]["code"], "AUDIT_LOG_FAILED")
+        self.assertIn("operation_result", payload["error"]["details"])
+
+        with self._env(HFC_AUDIT_LOG=str(self.root)):
+            stdout = io.StringIO()
+            stderr = io.StringIO()
+            with mock.patch.object(core, "snapshot_processes", return_value=self.procs):
+                with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                    human_code = cli.main(["list"])
+        self.assertEqual(human_code, cli.EXIT_AUDIT)
+        self.assertEqual(stdout.getvalue(), "")
+        self.assertIn("AUDIT_LOG_FAILED", stderr.getvalue())
+
+        conflict_audit = self.task_dir / "task"
+        with self._env(HFC_AUDIT_LOG=str(conflict_audit)):
+            stdout = io.StringIO()
+            stderr = io.StringIO()
+            with mock.patch.object(core, "snapshot_processes", return_value=self.procs):
+                with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                    conflict_code = cli.main(["--json", "status"])
+        self.assertEqual(conflict_code, cli.EXIT_AUDIT)
+        conflict_payload = json.loads(stdout.getvalue())
+        self.assertEqual(conflict_payload["error"]["code"], "AUDIT_LOG_FAILED")
+        self.assertEqual(conflict_payload["error"]["details"]["reason"], "audit_log_conflicts_task_file")
+        self.assertFalse(conflict_audit.exists())
 
     def test_unexpected_internal_error_exit_code(self) -> None:
         stdout = io.StringIO()
